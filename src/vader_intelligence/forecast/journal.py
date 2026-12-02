@@ -102,6 +102,72 @@ def correction_lineage(db, table, payload):
 RULES = ("current", "draft")
 
 
+def validate_v5_coverage(db, evaluation, item):
+    """Validate source-pass attribution for unscored coverage in v5 records."""
+    from .evidence import PROOF
+
+    collector_hash = evaluation["report"].get("collector_config_hash")
+    namespace = evaluation["report"].get("observer_namespace")
+    contracts.identifier(namespace)
+    refs = [
+        ref
+        for ref in item["references"]
+        if ref["table"] in ("forecast_bindings", "discovery_passes")
+    ]
+    status = item["cutoff_status"]
+    if status == "unattempted":
+        if len(refs) != 1 or refs[0]["table"] != "forecast_bindings":
+            raise ValueError("unattempted coverage needs one binding reference")
+        binding_row = parent(
+            db, "forecast_bindings", refs[0]["key"]["id"], item["mode"], M9_DECISION_BINDING
+        )
+        binding = json.loads(binding_row["payload_json"])
+        if (
+            binding["game_id"] != item["game_id"]
+            or binding["config_hash"] != evaluation["config_hash"]
+            or binding["policy_version"] != evaluation["report"]["policy"]["policy_version"]
+        ):
+            raise ValueError("unattempted binding differs from evaluation cohort")
+        source_id = binding["manifest"].get("source_pass_id")
+        if source_id is None:
+            raise ValueError("unattempted binding has no source discovery pass")
+        source = json.loads(
+            parent(db, "discovery_passes", source_id, item["mode"], M10_DECISION_DISCOVERY)[
+                "payload_json"
+            ]
+        )
+        if source["config_hash"] != collector_hash:
+            raise ValueError("unattempted binding belongs to another collector cohort")
+    elif status == "no_binding":
+        if not refs or any(ref["table"] != "discovery_passes" for ref in refs):
+            raise ValueError("unbound coverage needs discovery pass references")
+        for ref in refs:
+            pass_id = ref["key"]["id"]
+            row = parent(db, "discovery_passes", pass_id, item["mode"], M10_DECISION_DISCOVERY)
+            source = json.loads(row["payload_json"])
+            if not source["complete"] or source["config_hash"] != collector_hash:
+                raise ValueError("unbound coverage belongs to another collector cohort")
+            observed = db.execute(
+                "SELECT 1 FROM forecast_receipts r WHERE r.discovery_id=? AND"
+                + PROOF
+                + " AND json_extract(r.payload_json,'$.clock_status')='trusted' LIMIT 1",
+                (pass_id, namespace),
+            ).fetchone()
+            game = db.execute(
+                "SELECT 1 FROM eligibility WHERE run_id=? AND id>? AND id<=? AND game_id=? LIMIT 1",
+                (
+                    source["run_id"],
+                    source["eligibility_after_id"],
+                    source["eligibility_through_id"],
+                    item["game_id"],
+                ),
+            ).fetchone()
+            if observed is None or game is None:
+                raise ValueError("unbound coverage lacks witnessed game evidence")
+    else:
+        raise ValueError("unsupported unscored coverage status")
+
+
 def validate_links(db, table, p, rules="current"):
     """Link, reference and provenance rules of a record (storage validity).
 
@@ -298,6 +364,10 @@ def validate_links(db, table, p, rules="current"):
             ref = reference(db, "fetches", {"id": p["fetch_id"]}, rules)
             if ref["source_mode"] == "synthetic" and p["mode"] != "synthetic":
                 raise ValueError("synthetic receipt cannot be promoted")
+    if table == "evaluation_runs" and p.get("evaluator_version") == "evaluation-v5":
+        collector_hash = p["report"].get("collector_config_hash")
+        if collector_hash is not None:
+            contracts.sha(collector_hash)
     if table == "evaluation_runs" and p["supersedes_id"] is not None:
         previous = json.loads(parent(db, table, p["supersedes_id"], p["mode"])["payload_json"])
         if any(
@@ -305,6 +375,10 @@ def validate_links(db, table, p, rules="current"):
             for k in ("dataset", "protocol", "config_hash", "view", "population_manifest")
         ):
             raise ValueError("evaluation correction changed cohort")
+        if p.get("evaluator_version") == "evaluation-v5" and previous["report"].get(
+            "collector_config_hash"
+        ) != p["report"].get("collector_config_hash"):
+            raise ValueError("evaluation correction changed collector cohort")
     if table == "evaluation_items":
         evaluation = json.loads(
             parent(db, "evaluation_runs", p["evaluation_id"], p["mode"])["payload_json"]
@@ -328,6 +402,12 @@ def validate_links(db, table, p, rules="current"):
                 raise ValueError("evaluation forecasters differ from the decision's")
             if any(decision[k] != evaluation[k] for k in ("dataset", "protocol", "config_hash")):
                 raise ValueError("evaluation decision cohort mismatch")
+            if evaluation.get("evaluator_version") == "evaluation-v5":
+                pin = decision["manifest"].get("discovery")
+                if pin is not None and pin["collector_config_hash"] != evaluation["report"].get(
+                    "collector_config_hash"
+                ):
+                    raise ValueError("evaluation collector cohort differs from decision")
             for name, score in p["scores"].items():
                 if score is None or not current:
                     continue
@@ -338,6 +418,8 @@ def validate_links(db, table, p, rules="current"):
                     raise ValueError(f"score for {name} without a stored cutoff probability")
                 if decision["discovery_id"] is None:
                     raise ValueError("scored item requires discovery provenance")
+        elif evaluation.get("evaluator_version") == "evaluation-v5":
+            validate_v5_coverage(db, evaluation, p)
         if p["publication_id"] is not None:
             publication = parent(db, "forecast_publications", p["publication_id"], p["mode"])
             if publication["decision_id"] != p["decision_id"]:

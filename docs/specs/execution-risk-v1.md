@@ -169,6 +169,14 @@ Checks in this fixed order; all failing reasons are collected (not only the firs
     `auto_kill_on_loss_stop`)
 11. `order_rate_limit`, `open_orders_limit`
 
+Live risk-increasing orders require at least one equity-history observation at or before
+`now`; future-only observations cannot establish a loss-stop baseline. This guard checks
+presence, not completeness, freshness, provenance, coverage of the UTC day boundary, or
+the true historical high-water mark. Caller-supplied snapshots alone do not establish
+those guarantees; a durable, validated equity-history source remains a live-readiness
+requirement. Paper behavior is unchanged, and this missing-history gate does not block
+risk-reducing sells.
+
 Strategies and research pods receive a read-only risk interface (`evaluate` only via the
 executor). There is no function that edits limits except the operator CLI path that
 appends a `risk_limit_versions` row.

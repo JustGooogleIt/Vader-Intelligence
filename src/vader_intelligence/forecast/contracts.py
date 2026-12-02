@@ -455,6 +455,10 @@ def key(table, p):
                 "outcome_manifest",
             )
         ]
+        # Earlier evaluators keep their frozen key; v4 and v5 distinguish even empty
+        # or otherwise identical populations from different collector configurations.
+        if p["evaluator_version"] in ("evaluation-v4", "evaluation-v5"):
+            values.append(p["report"]["collector_config_hash"])
     else:
         values = [p["evaluation_id"], p["opportunity_key"]]
     return digest([table, *values])

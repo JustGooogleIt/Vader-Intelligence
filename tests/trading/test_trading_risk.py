@@ -139,6 +139,40 @@ def test_live_requires_every_limit_and_starts_with_kill_switch_engaged(tmp_path)
     assert simulation_defaults(D(2000)).max_event_exposure == D(100)
 
 
+@pytest.mark.parametrize(
+    "history", [(), ((at(11), D(1000)),), ((at(11), D(1000)), (at(20), D(1200)))]
+)
+def test_live_rejects_buy_without_as_of_equity_history(tmp_path, history):
+    with open_ledger(tmp_path / "live.sqlite3", "live") as ledger:
+        ledger.set_kill_switch(False, "test", "operator", at())
+        decision = evaluate(ledger, history=history)
+        assert isinstance(decision, Rejection)
+        assert "state_unknown" in decision.reasons
+        assert "equity_history_missing" in decision.checks[2]["value"]
+
+
+def test_missing_live_equity_history_does_not_block_reduce_only_sell(tmp_path):
+    with open_ledger(tmp_path / "live.sqlite3", "live") as ledger:
+        ledger.set_kill_switch(False, "test", "operator", at())
+        _, held = approve(ledger, make_intent(t=1), "10", t=1)
+        ledger.append_event(submit_requested(held, 1))
+        ledger.append_fill(fill(held, 10, t=1, src="exchange"))
+        sell = make_intent(action="sell", price="0.44", qty="4", t=10)
+        decision = evaluate(ledger, sell, history=((at(11), D(1000)),))
+        assert isinstance(decision, Approval)
+        assert decision.quantity == D(4)
+
+
+def test_live_history_accepts_cutoff_and_ignores_future_points(tmp_path):
+    with open_ledger(tmp_path / "live.sqlite3", "live") as ledger:
+        ledger.set_kill_switch(False, "test", "operator", at())
+        decision = evaluate(ledger, history=((NOW, D(1000)), (at(11), D(5000))))
+        assert isinstance(decision, Approval)
+        checks = {check["check"]: check for check in decision.checks}
+        assert checks["daily_loss_stop"]["value"] == "0"
+        assert checks["drawdown_stop"]["value"] == "0"
+
+
 def test_freshness_forecast_and_market_gates(tmp_path):
     with open_ledger(tmp_path / "l.sqlite3") as ledger:
         assert "data_stale" in evaluate(ledger, snap=book(t=20)).reasons  # from the future

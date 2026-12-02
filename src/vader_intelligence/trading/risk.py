@@ -403,8 +403,11 @@ class RiskEngine:
             "all_required" if self.environment == "live" else "unset_not_enforced",
         )
         flags = set(ctx.unknown_state) | set(projection.unknown_flags())
-        if self.environment == "live" and not ctx.equity_history:
-            flags.add("equity_history_missing")  # loss stops cannot be evaluated: fail closed
+        if self.environment == "live" and not any(
+            utc(timestamp) <= now for timestamp, _ in ctx.equity_history
+        ):
+            # Future observations are ignored by equity_stops and cannot establish history.
+            flags.add("equity_history_missing")
         unknown = tuple(sorted(flags))
         check("state_unknown", not (increasing and unknown), ",".join(unknown) or None)
         market_ok = (

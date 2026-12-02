@@ -44,7 +44,9 @@ from . import outcomes, scoring
 # schedule_changed_after_decision disposition (D-003).
 # evaluation-v3 (D-017): a game proven final keeps its identity when a later
 # refresh run's schedule fetch failed (F50 stand-in mapping in outcomes.join).
-EVALUATOR_VERSION = "evaluation-v3"
+# evaluation-v4: attribute unattempted and unbound coverage to collector cohorts.
+# evaluation-v5: validate cohort attribution at the journal and replay boundary.
+EVALUATOR_VERSION = "evaluation-v5"
 HORIZON = 3600
 VIEWS = {
     "forward-shadow": "forward_shadow",
@@ -144,14 +146,18 @@ def _cohort_rows(db, protocol, dataset, modes, start_date, through_date):
 
 
 def _unattempted_bindings(
-    db, protocol, binding_mode, decided_games, as_of, start_date, through_date
+    db, protocol, binding_mode, decided_games, as_of, start_date, through_date, collector_hash
 ):
     rows = db.execute(
-        "SELECT id, payload_json FROM forecast_bindings WHERE policy_version=? AND config_hash=?"
-        " AND mode=? ORDER BY json_extract(payload_json,'$.cutoff'), id",
-        (protocol.policy_version, protocol.config_hash, binding_mode),
+        "SELECT b.id, b.payload_json FROM forecast_bindings b"
+        " JOIN discovery_passes p ON p.id=json_extract(b.payload_json,'$.manifest.source_pass_id')"
+        " WHERE b.policy_version=? AND b.config_hash=? AND b.mode=?"
+        " AND json_extract(p.payload_json,'$.config_hash')=?"
+        " ORDER BY json_extract(b.payload_json,'$.cutoff'), b.id",
+        (protocol.policy_version, protocol.config_hash, binding_mode, collector_hash),
     ).fetchall()
     out = []
+    seen_games = set()
     for binding_id, payload_json in rows:
         payload = json.loads(payload_json) | {"id": binding_id}
         if payload["game_id"] in decided_games:
@@ -164,28 +170,40 @@ def _unattempted_bindings(
             continue
         if through_date is not None and day > through_date.isoformat():
             continue
+        if payload["game_id"] in seen_games:
+            raise ValueError("multiple binding revisions require explicit as-of selection")
+        seen_games.add(payload["game_id"])
         out.append(payload)
     return out
 
 
 def _unbound_games(
-    db, protocol, binding_mode, namespace, known_games, as_of, start_date, through_date
+    db,
+    protocol,
+    binding_mode,
+    namespace,
+    known_games,
+    as_of,
+    start_date,
+    through_date,
+    collector_hash,
 ):
     """Games with eligibility decisions in witnessed complete passes of this lineage but
     no binding in the cohort: counted from the frozen manifest, never silently dropped."""
     passes = db.execute(
-        "SELECT p.run_id, json_extract(p.payload_json,'$.eligibility_after_id'),"
+        "SELECT p.id, p.run_id, json_extract(p.payload_json,'$.eligibility_after_id'),"
         " json_extract(p.payload_json,'$.eligibility_through_id') FROM discovery_passes p"
         " WHERE json_extract(p.payload_json,'$.complete')=1"
         " AND json_extract(p.payload_json,'$.mode')=?"
+        " AND json_extract(p.payload_json,'$.config_hash')=?"
         " AND EXISTS (SELECT 1 FROM forecast_receipts r WHERE r.discovery_id=p.id AND"
         + PROOF
         + " AND json_extract(r.payload_json,'$.clock_status')='trusted')"
         " ORDER BY p.id",
-        (binding_mode, namespace),
+        (binding_mode, collector_hash, namespace),
     ).fetchall()
     games = {}
-    for run_id, after, through in passes:
+    for pass_id, run_id, after, through in passes:
         for game_id, reason, data_json, schedule_fetch_id in db.execute(
             "SELECT game_id, reason, data_json, schedule_fetch_id FROM eligibility"
             " WHERE run_id=? AND id>? AND id<=? AND game_id IS NOT NULL ORDER BY id",
@@ -201,12 +219,15 @@ def _unbound_games(
                     (str(game_id), schedule_fetch_id),
                 ).fetchone()
                 start = entity[0] if entity else None
-            entry = games.setdefault(game_id, {"reasons": {}, "scheduled_start": None})
+            entry = games.setdefault(
+                game_id, {"reasons": {}, "scheduled_start": None, "pass_ids": set()}
+            )
+            entry["pass_ids"].add(pass_id)
             entry["reasons"][reason] = entry["reasons"].get(reason, 0) + 1
             if start is not None:
                 entry["scheduled_start"] = start.replace("Z", "+00:00")
     unresolved = set()
-    for run_id, after, through in passes:
+    for _, run_id, after, through in passes:
         unresolved.update(
             row[0]
             for row in db.execute(
@@ -237,6 +258,7 @@ def _unbound_games(
                 "scheduled_start": start_time.isoformat(),
                 "cutoff": cutoff.isoformat(),
                 "reasons": dict(sorted(entry["reasons"].items())),
+                "pass_ids": sorted(entry["pass_ids"]),
             }
         )
     return out, sorted(unresolved)
@@ -314,19 +336,50 @@ def evaluate(
             excluded.append({"id": decision_id, "contract": 2, "reason": "pre_renewal_semantics"})
         else:
             decisions.append((decision_id, d))
-    forecaster_sets = {json.dumps(d.get("forecasters", [])) for _, d in decisions}
+    scoped_decisions = decisions
+    if collector_config_hash is not None:
+        scoped_decisions = [
+            (i, d)
+            for i, d in decisions
+            if (d["manifest"].get("discovery") or {}).get("collector_config_hash")
+            == collector_config_hash
+        ]
+    forecaster_sets = {json.dumps(d.get("forecasters", [])) for _, d in scoped_decisions}
     if len(forecaster_sets) > 1:
         raise ValueError("the cohort's decisions declare different forecaster sets")
     forecasters = json.loads(forecaster_sets.pop()) if forecaster_sets else []
     names = list(BASELINES) + [f["id"] for f in forecasters]
-    modes = {d["mode"] for _, d in decisions}
+    modes = {d["mode"] for _, d in scoped_decisions}
+    # Witnessed pass lineage resolves a selected cohort before unrelated synthetic
+    # bindings can influence its mode. A shared hash in both modes is ambiguous.
+    if collector_config_hash is not None and not injected:
+        pass_modes = db.execute(
+            "SELECT DISTINCT json_extract(p.payload_json,'$.mode') FROM discovery_passes p"
+            " WHERE json_extract(p.payload_json,'$.complete')=1"
+            " AND json_extract(p.payload_json,'$.config_hash')=?"
+            " AND EXISTS (SELECT 1 FROM forecast_receipts r WHERE r.discovery_id=p.id AND"
+            + PROOF
+            + " AND json_extract(r.payload_json,'$.clock_status')='trusted')",
+            (collector_config_hash, namespace),
+        ).fetchall()
+        modes.update("synthetic" if m == "synthetic" else VIEWS[view] for (m,) in pass_modes)
+    if collector_config_hash is None and not injected and not modes:
+        pass_modes = db.execute(
+            "SELECT DISTINCT json_extract(p.payload_json,'$.mode') FROM discovery_passes p"
+            " WHERE json_extract(p.payload_json,'$.complete')=1"
+            " AND EXISTS (SELECT 1 FROM forecast_receipts r WHERE r.discovery_id=p.id AND"
+            + PROOF
+            + " AND json_extract(r.payload_json,'$.clock_status')='trusted')",
+            (namespace,),
+        ).fetchall()
+        modes.update("synthetic" if m == "synthetic" else VIEWS[view] for (m,) in pass_modes)
     if len(modes) > 1:
         raise ValueError(f"dataset {dataset!r} mixes record modes {sorted(modes)}; not pooled")
     if modes:
         mode = modes.pop()
+        if injected and mode != "synthetic":
+            raise ValueError("an injected clock cannot produce a non-synthetic evaluation")
     else:
-        # No decision yet: the cohort's bindings say whether the lineage is synthetic; an
-        # injected clock (synthetic run) can only ever write a synthetic evaluation.
         binding_modes = {
             row[0]
             for row in db.execute(
@@ -345,6 +398,20 @@ def evaluate(
             unpinned.append(decision_id)
         else:
             pinned.setdefault(pin["collector_config_hash"], []).append(decision_id)
+    # Coverage can exist before any decision. Include witnessed pass cohorts so a
+    # decision-free evaluation cannot silently pool multiple collector configurations.
+    pass_hashes = db.execute(
+        "SELECT DISTINCT json_extract(p.payload_json,'$.config_hash') FROM discovery_passes p"
+        " WHERE json_extract(p.payload_json,'$.complete')=1"
+        " AND json_extract(p.payload_json,'$.mode')=?"
+        " AND EXISTS (SELECT 1 FROM forecast_receipts r WHERE r.discovery_id=p.id AND"
+        + PROOF
+        + " AND json_extract(r.payload_json,'$.clock_status')='trusted')",
+        (binding_mode, namespace),
+    ).fetchall()
+    for (pass_hash,) in pass_hashes:
+        if pass_hash is not None:
+            pinned.setdefault(pass_hash, [])
     cohorts = sorted(pinned)
     if collector_config_hash is None:
         if len(cohorts) > 1:
@@ -354,12 +421,20 @@ def evaluate(
                 + "; evaluate each as a separate cohort with --collector-config-hash"
             )
         collector_config_hash = cohorts[0] if cohorts else None
-    elif collector_config_hash not in pinned and decisions:
-        raise ValueError("no decision in this dataset pins that collector configuration hash")
+    elif collector_config_hash not in pinned:
+        raise ValueError("no decision or witnessed pass pins that collector configuration hash")
     unattributed = []
-    # A game decided anywhere in the dataset, under any contract, is never also an
-    # unattempted opportunity.
-    decided_games = {d["game_id"] for _, d in all_decisions}
+    # A decision under any contract excludes a duplicate only within its collector
+    # cohort; an observation of the same game in another cohort is separate coverage.
+    decided_games = {
+        d["game_id"]
+        for _, d in all_decisions
+        if (d["manifest"].get("discovery") is None and len(cohorts) <= 1)
+        or (
+            d["manifest"].get("discovery") is not None
+            and d["manifest"]["discovery"]["collector_config_hash"] == collector_config_hash
+        )
+    }
     if len(cohorts) > 1:
         # With several collector cohorts an unpinned abstention belongs to none; it is
         # reported, not pooled into every cohort.
@@ -371,11 +446,26 @@ def evaluate(
             and d["manifest"]["discovery"]["collector_config_hash"] == collector_config_hash
         ]
     bindings = _unattempted_bindings(
-        db, protocol, binding_mode, decided_games, as_of, start_date, through_date
+        db,
+        protocol,
+        binding_mode,
+        decided_games,
+        as_of,
+        start_date,
+        through_date,
+        collector_config_hash,
     )
     known_games = decided_games | {b["game_id"] for b in bindings}
     unbound, unresolved_candidates = _unbound_games(
-        db, protocol, binding_mode, namespace, known_games, as_of, start_date, through_date
+        db,
+        protocol,
+        binding_mode,
+        namespace,
+        known_games,
+        as_of,
+        start_date,
+        through_date,
+        collector_config_hash,
     )
     total = len(decisions) + len(bindings) + len(unbound)
     if total > MAX_OPPORTUNITIES:
@@ -456,7 +546,16 @@ def evaluate(
                 }
             )
             item = common | {
-                "references": [],
+                "references": (
+                    [reference(db, "forecast_bindings", {"id": record["id"]})]
+                    if EVALUATOR_VERSION == "evaluation-v5" and origin == "unattempted"
+                    else [
+                        reference(db, "discovery_passes", {"id": pass_id})
+                        for pass_id in record["pass_ids"]
+                    ]
+                    if EVALUATOR_VERSION == "evaluation-v5" and origin == "no_binding"
+                    else []
+                ),
                 "opportunity_key": key,
                 "game_id": game_id,
                 "horizon": HORIZON,
@@ -562,7 +661,7 @@ def evaluate(
                 kalshi_id=outcome.kalshi_id,
                 mapping_id=outcome.mapping_id,
                 mlb_id=outcome.mlb_id,
-                references=list(outcome.references),
+                references=item["references"] + list(outcome.references),
             )
             payout = outcome.payout
             if payout is not None:
@@ -626,6 +725,8 @@ def evaluate(
             unresolved_candidates,
         )
         report["record_contract"] = record_contract
+        if EVALUATOR_VERSION == "evaluation-v5":
+            report["observer_namespace"] = namespace
         report["forecasters"] = forecaster_report(items, forecasters)
         report["excluded_decisions"] = excluded[:1000]
         publication_manifest = [
@@ -674,6 +775,7 @@ def evaluate(
             " FROM evaluation_runs WHERE json_extract(payload_json,'$.dataset')=? AND mode=?"
             " AND json_extract(payload_json,'$.protocol')=?"
             " AND json_extract(payload_json,'$.config_hash')=? AND view=?"
+            " AND json_extract(payload_json,'$.report.collector_config_hash') IS ?"
             " AND json_extract(payload_json,'$.population_manifest')=?"
             " ORDER BY id DESC LIMIT 1",
             (
@@ -682,6 +784,7 @@ def evaluate(
                 protocol.protocol_id,
                 protocol.config_hash,
                 view,
+                collector_config_hash,
                 __import__("vader_intelligence.provenance", fromlist=["json_text"]).json_text(
                     population
                 ),

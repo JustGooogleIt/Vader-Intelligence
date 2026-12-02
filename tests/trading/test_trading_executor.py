@@ -180,6 +180,19 @@ def test_reconcile_mismatch_and_never_submitted_orders(tmp_path):
             Executor(again, FakeVenue("live"), RiskEngine("paper"), FEES)
 
 
+def test_live_executor_blocks_future_only_equity_history(tmp_path):
+    path = tmp_path / "live.sqlite3"
+    open_ledger(path, "live").close()
+    venue = FakeVenue("live")
+    ledger, executor = make(path, venue, "live")
+    with ledger:
+        ledger.set_kill_switch(False, "test", "operator", at())
+        placement = place(executor, history=((at(11), D(1000)),))
+        assert isinstance(placement.decision, Rejection)
+        assert "state_unknown" in placement.decision.reasons
+        assert not venue.submit_calls
+
+
 def test_live_reconcile_records_observed_balance(tmp_path):
     open_ledger(tmp_path / "live.sqlite3", "live").close()
     venue = FakeVenue("live")

@@ -9,6 +9,7 @@ import copy
 import hashlib
 import json
 import sys
+from dataclasses import replace
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -585,6 +586,82 @@ def other_cohort_abstention(store, game_id=900002, start=at(20, 0)):
     return digest(other_config)
 
 
+def test_unbound_game_from_other_collector_is_not_in_cohort(store, config):
+    from test_collector import handler_for
+
+    to_schema4(store)
+    data = fixture_data()
+    event = json.loads(next(r["body"] for r in data["responses"] if r["stage"] == "event"))
+    base, _, _ = handler_for(data)
+
+    def one_bad(request):
+        if "/events/" in request.url.path:
+            broken = copy.deepcopy(event)
+            broken["markets"][1]["rules_primary"] = "garbage rule that will not parse"
+            return response(data=broken)
+        return base(request)
+
+    collect(store, config, origin=at(18, 3), handler=one_bad)
+    assert tick_at(store, PROTO, at(18, 3, 30))["bindings_prepared"] == 0
+    other_hash = other_cohort_abstention(store)
+    result = evaluate_at(store, at(23, 40), view="forward-shadow", collector_config_hash=other_hash)
+    assert result["report"]["population"]["U"] == 1
+    assert result["report"]["population"]["no_binding"] == 0
+    assert f"game:{GAME_ID}" not in items_of(store, result["evaluation_id"])
+
+
+def test_unattempted_binding_from_other_collector_is_not_in_cohort(store, config):
+    to_schema4(store)
+    collect(store, config, origin=at(18, 3))
+    assert tick_at(store, PROTO, at(18, 3, 30))["bindings_prepared"] == 1
+    other_hash = other_cohort_abstention(store)
+    result = evaluate_at(store, at(23, 40), view="forward-shadow", collector_config_hash=other_hash)
+    assert result["report"]["population"]["U"] == 1
+    assert result["report"]["population"]["unattempted"] == 0
+    assert f"game:{GAME_ID}" not in items_of(store, result["evaluation_id"])
+
+
+def test_witnessed_pass_cohorts_without_decisions_are_not_pooled(store, config):
+    to_schema4(store)
+    collect(store, config, origin=at(18, 3))
+    tick_at(store, PROTO, at(18, 3, 30))
+    collect(store, replace(config, max_pages=config.max_pages + 1), origin=at(18, 4))
+    tick_at(store, PROTO, at(18, 4, 30))
+    assert store.db.execute("SELECT COUNT(*) FROM forecast_decisions").fetchone()[0] == 0
+    with pytest.raises(ValueError, match="separate cohort"):
+        evaluate_at(store, at(23, 40), view="forward-shadow")
+    hashes = [
+        json.loads(row[0])["config_hash"]
+        for row in store.db.execute("SELECT payload_json FROM discovery_passes ORDER BY id")
+    ]
+    assert len(set(hashes)) == 2
+    first = evaluate_at(store, at(23, 40), view="forward-shadow", collector_config_hash=hashes[0])
+    second = evaluate_at(store, at(23, 40), view="forward-shadow", collector_config_hash=hashes[1])
+    assert first["report"]["population"]["unattempted"] == 1
+    assert second["report"]["population"]["no_binding"] == 1
+    assert first["evaluation_id"] != second["evaluation_id"]
+    assert second["existing"] is False and second["supersedes_id"] is None
+    assert store.verify_integrity() == []
+
+
+def test_other_cohort_decision_does_not_hide_binding_coverage(store, config):
+    to_schema4(store)
+    collect(store, replace(config, max_pages=config.max_pages + 1), origin=at(18, 2))
+    tick_at(store, PROTO, at(18, 2, 30))
+    pass_hash = json.loads(
+        store.db.execute(
+            "SELECT payload_json FROM discovery_passes ORDER BY id LIMIT 1"
+        ).fetchone()[0]
+    )["config_hash"]
+    collect(store, config, origin=at(18, 3))
+    tick_at(store, PROTO, at(18, 3, 30))
+    assert tick_at(store, PROTO, at(18, 5, 30))["decisions_eligible"] == 1
+    result = evaluate_at(store, at(23, 40), view="forward-shadow", collector_config_hash=pass_hash)
+    assert result["report"]["population"]["unattempted"] == 1
+    assert result["report"]["population"]["decisions"] == 0
+    assert f"game:{GAME_ID}" in items_of(store, result["evaluation_id"])
+
+
 def test_mixed_collector_cohorts_are_evaluated_separately(store, config, monkeypatch):
     forward_slice(store, config)
     settle(store, config, monkeypatch, settlement_evidence())
@@ -629,6 +706,29 @@ def test_repeat_with_identical_manifests_returns_the_existing_evaluation(
     assert again["existing"] is True and again["evaluation_id"] == first["evaluation_id"]
     assert store.db.execute("SELECT COUNT(*) FROM evaluation_runs").fetchone()[0] == 1
     assert list_evaluations(store.db)["count"] == 1
+
+
+def test_v4_keeps_prior_evaluation_immutable_and_versioned(store, config, monkeypatch):
+    from vader_intelligence.evaluation import service as evaluation_service
+
+    forward_slice(store, config)
+    monkeypatch.setattr(evaluation_service, "EVALUATOR_VERSION", "evaluation-v3")
+    old = evaluate_at(store, at(23, 40), view="forward-shadow")
+    old_row = store.db.execute(
+        "SELECT payload_json, digest FROM evaluation_runs WHERE id=?", (old["evaluation_id"],)
+    ).fetchone()
+    monkeypatch.setattr(evaluation_service, "EVALUATOR_VERSION", "evaluation-v4")
+    new = evaluate_at(store, at(23, 41), view="forward-shadow")
+    assert new["evaluation_id"] != old["evaluation_id"]
+    assert new["supersedes_id"] == old["evaluation_id"]
+    assert "evaluator_changed" in new["report"]["supersedes"]["reason"]
+    assert (
+        store.db.execute(
+            "SELECT payload_json, digest FROM evaluation_runs WHERE id=?", (old["evaluation_id"],)
+        ).fetchone()
+        == old_row
+    )
+    assert store.verify_integrity() == []
 
 
 def test_budget_exhaustion_writes_nothing_and_retry_succeeds(store, config, monkeypatch):

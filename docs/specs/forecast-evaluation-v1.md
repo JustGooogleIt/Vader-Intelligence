@@ -511,6 +511,26 @@ cohort that is reported separately. Never pool results across collector configur
 hashes, in either view. The §2 rule against configuration drift within a cohort
 continues to govern the research protocol configuration.
 
+`evaluation-v4` attributes unattempted bindings to their source discovery pass and
+unbound coverage to witnessed passes with the selected collector hash. Distinct hashes
+also produce distinct evaluation identities, including when population manifests match;
+prior evaluator records retain their original keys and meaning. If witnessed passes
+contain multiple hashes and no cohort is selected, evaluation refuses to pool them.
+Passes without attributable collector configuration, and bindings without a source
+pass, cannot establish cohort coverage. Selection currently considers witnessed pass
+hashes across the archive, even outside the requested dates; this conservative check can
+require an explicit cohort selection for otherwise unrelated periods.
+
+`evaluation-v5` records typed source references for unattempted and unbound items.
+Journal writes and integrity replay compare the declared collector hash with each
+pinned decision or coverage source, and refuse cross-cohort corrections. Unbound items
+cite the witnessed complete passes and game evidence; unattempted items cite their
+binding and its source pass. A hash shared by synthetic and live passes is ambiguous
+and is refused; an injected clock cannot establish a non-synthetic evaluation.
+Multiple binding revisions for one unattempted game are refused until a versioned
+as-of revision-selection policy exists. These rules apply to v5 records only and do
+not reinterpret stored v4 or earlier records.
+
 Within **each** view, paired metrics use the same games for constant and midpoint:
 both meet that view's forecast requirements and have a scorable binary outcome.
 Report mean per-game `midpoint_score − constant_score` (negative favors midpoint), N
