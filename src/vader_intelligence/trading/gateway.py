@@ -182,8 +182,12 @@ class ExchangeGateway(Protocol):
       total cash comparable with the ledger's projected cash, or None when unknown.
     - Optional: `settlements_since(cursor)` returns `(records, next_cursor)`, each record a
       `VenueSettlement` or an `UnreadableSettlement`, for gateways whose venue settles
-      markets (the live adapter). Gateways without it (the simulator, the dry run) leave
-      settlements to their caller.
+      markets. For paper settlement proof, an origin replay beginning at None must expose
+      every retained settlement revision; repeated calls advance until a None or stable
+      cursor. Partial, expired or unavailable history must raise, never masquerade as a
+      complete listing. The executor bounds the scan and requires matching evidence on
+      every reconciliation. Only the built-in ledger-derived PaperExchange may proceed
+      without this interface, as simulation rather than independent venue proof.
     """
 
     environment: str  # "paper" | "live"

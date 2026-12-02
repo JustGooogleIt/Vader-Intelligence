@@ -34,11 +34,11 @@ from itertools import product
 from pathlib import Path
 
 from ..provenance import source_hash
-from .executor import Executor
+from .executor import PENDING_TERMINAL_PREFIX, Executor
 from .fees import DEFAULT_FEE_SCHEDULE, PROVISIONAL_SCHEDULES, FeeSchedule
 from .gateway import CancelResult, GatewayEvent, OrderStatus, SubmitResult
 from .instruments import Market, identifier
-from .ledger import Ledger
+from .ledger import Ledger, LedgerError
 from .marketdata import BookSnapshot, assume_depth
 from .money import (
     ONE,
@@ -410,16 +410,31 @@ class PaperExchange:
             status = state.status
         else:
             status = "open" if self._arrived(client_order_id) else "pending"
+            # The synthetic matching engine persists its own emitted terminal events
+            # with the input checkpoint, so a restart can recover its venue state.
+            for key, record in self.ledger.processed_inputs().items():
+                if not key.startswith(PENDING_TERMINAL_PREFIX):
+                    continue
+                event = record["data"]["event"]
+                if event["client_order_id"] != client_order_id or event["source"] != "simulated":
+                    continue
+                reason = event["payload"].get("reason")
+                timestamp = event.get("exchange_ts")
+                if reason and timestamp:
+                    expected = self._event(state.order, event["kind"], utc(timestamp), reason)
+                    if expected.event_id == event["event_id"]:
+                        status = event["kind"]
         return OrderStatus(
             client_order_id, status, state.filled_quantity, f"paper-{client_order_id}"
         )
 
     def open_orders(self):
-        return [
+        listed = [
             self.lookup(coid)
             for coid, s in sorted(self.ledger.projection().orders.items())
             if s.active and self._arrived(coid)
         ]
+        return [item for item in listed if item.status == "open"]
 
     def fills_since(self, cursor):
         fills = [f for f in self.ledger.fills() if f.source == "simulated"]
@@ -770,6 +785,12 @@ def run_paper(config, inputs, ledger_path, *, fault=None):
                         input_key=key,
                         checkpoint={"intent": intent.intent_id},
                     )
+            if kind in ("snapshot", "arrival", "settlement") and executor.needs_reconcile:
+                report = executor.reconcile(now=ts)
+                if not report.clean:
+                    raise LedgerError(f"paper reconciliation unresolved: {report.unresolved}")
+            if kind == "settlement" and ledger.processed(key) is None:
+                executor.ingest(now=ts, settlement=payload, input_key=key, checkpoint=mark)
             if mark.value is not None:
                 equity_history.append((ts, dec(mark.value["equity"])))
             for arrive, coid in exchange.scheduled:

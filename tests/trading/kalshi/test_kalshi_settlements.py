@@ -129,8 +129,8 @@ def test_a_settlement_ahead_of_a_lagging_fill_waits_for_the_fill(tmp_path):
     cursor = h.ledger.processed(SETTLEMENTS_CURSOR)  # from the reconciliation before placing
     h.double.settle(TICKER, "yes")
     report = h.executor.reconcile(now=h.at(3700))
-    # The venue's order is executed but the ledger's is not: still active.
-    assert "settlement_orders_active:" + TICKER in report.unresolved
+    # The missing fill defers all settlement reads until reconciliation is complete.
+    assert "settlements_deferred" in report.unresolved
     assert any(r.startswith("fills_missing:") for r in report.unresolved)
     assert h.ledger.settlements() == []
     assert h.ledger.processed(SETTLEMENTS_CURSOR) == cursor  # read again next time
@@ -161,9 +161,9 @@ def netted_partial_fills(tmp_path, *, hidden):
 def test_fills_the_venue_reported_must_all_be_recorded_before_settling(tmp_path):
     h = netted_partial_fills(tmp_path, hidden=True)
     report = h.executor.reconcile(now=h.at(3700))
-    # The settled counts equal the ledger's holding, but both orders are short of the
-    # fill counts the venue reported when it canceled them.
-    assert "settlement_fills_missing:" + TICKER in report.unresolved
+    # Netted missing fills must not allow settlement, even when the holding agrees.
+    assert "settlements_deferred" in report.unresolved
+    assert sum(r.startswith("fills_missing:") for r in report.unresolved) == 2
     assert h.ledger.settlements() == []
     h.double.publish()
     settled_cleanly(h, 3800)
