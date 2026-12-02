@@ -20,11 +20,13 @@ import time
 import numpy as np
 
 from ..datasets import splits
+from ..features import definitions
 from ..models import calibration as calibration_lib
-from ..models import metrics, search
-from ..models.artifact import ModelArtifact, dependency_versions, predict_proba
+from ..models import cv, metrics, search
+from ..models.artifact import ModelArtifact, check_inputs, dependency_versions, predict_proba
 from ..models.preprocess import FeatureSpec
 from ..provenance import source_hash
+from . import label_guard
 
 FAMILIES = ("logistic", "gbm")
 DEFAULT_GRIDS = {
@@ -138,6 +140,7 @@ def fit(
     dataset_id,
     development,
     *,
+    validation,
     family,
     split,
     grid=None,
@@ -156,6 +159,7 @@ def fit(
         raise ValueError(f"family must be one of {FAMILIES}")
     if calibration not in CALIBRATIONS:
         raise ValueError(f"calibration must be one of {CALIBRATIONS}")
+    definitions.require_safe_feature_manifest(manifest["feature_set"])
     if len(development) < MIN_DEVELOPMENT_ROWS:
         raise ValueError(
             f"insufficient rows: development {len(development)} (≥{MIN_DEVELOPMENT_ROWS})"
@@ -163,6 +167,16 @@ def fit(
     names = [f["name"] for f in manifest["feature_set"]["features"]]
     specs = feature_specs(manifest)
     X, y, dates, groups = matrices(development, names)
+    latest_label_at = label_guard.check(development, validation, context="final fit and calibration")
+    folds = cv.chronological_folds(
+        dates, groups, n_folds=n_folds, embargo_days=split.embargo_days
+    )
+    for index, (train_index, test_index) in enumerate(folds):
+        label_guard.check(
+            [development[i] for i in train_index],
+            [development[i] for i in test_index],
+            context=f"fold {index}",
+        )
     grid = grid or DEFAULT_GRIDS[family]
     result = search.grid_search(
         family,
@@ -194,6 +208,7 @@ def fit(
         "search": result.summary(),
         "calibration": calibration,
         "calibration_fit_on": "out-of-fold development predictions",
+        "label_availability": {"policy": label_guard.POLICY, "latest_label_at": latest_label_at},
         "seed": seed,
         "code_hash": source_hash(),
         "dependencies": dependency_versions(),
@@ -203,7 +218,12 @@ def fit(
 
 def validation_metrics(artifact, manifest, validation, *, seed):
     """Selection-biased validation comparison of an artifact against the baselines."""
+    definitions.require_safe_feature_manifest(manifest["feature_set"])
+    if artifact.training.get("feature_set") != manifest["feature_set"]["name"]:
+        raise ValueError("model and dataset use different feature sets")
+    label_guard.check_artifact(artifact, validation)
     names = [f["name"] for f in manifest["feature_set"]["features"]]
+    check_inputs(artifact, names)
     Xv, yv, _, gv = matrices(validation, names)
     p = predict_proba(artifact, Xv)
     return compare(p, validation, names, yv, gv, seed=seed) | {
@@ -232,6 +252,7 @@ def train(
     if calibration not in CALIBRATIONS:
         raise ValueError(f"calibration must be one of {CALIBRATIONS}")
     manifest = registry.dataset(dataset_id)
+    definitions.require_safe_feature_manifest(manifest["feature_set"])
     pin = splits.guard(registry, dataset_id, split, pin_if_missing=True)
     rows = registry.dataset_rows(dataset_id)
     development, validation = splits.development_and_validation(rows, split)
@@ -244,6 +265,7 @@ def train(
         manifest,
         dataset_id,
         development,
+        validation=validation,
         family=family,
         split=split,
         grid=grid,
@@ -302,8 +324,12 @@ def evaluate_holdout(registry, dataset_id, model_id, split, *, seed=0):
     from ..models.artifact import ModelArtifact as _Artifact
 
     manifest = registry.dataset(dataset_id)
+    definitions.require_safe_feature_manifest(manifest["feature_set"])
     names = [f["name"] for f in manifest["feature_set"]["features"]]
     artifact = _Artifact.from_dict(__import__("json").loads(registry.model_artifact(model_id)))
+    if artifact.training.get("feature_set") != manifest["feature_set"]["name"]:
+        raise ValueError("model and dataset use different feature sets")
+    check_inputs(artifact, names)
     if artifact.training.get("dataset_id") != dataset_id:
         raise ValueError("model was trained on another dataset")
     if artifact.training.get("split", {}).get("key") != split.key:
@@ -311,9 +337,13 @@ def evaluate_holdout(registry, dataset_id, model_id, split, *, seed=0):
     key = splits.holdout_key(registry, dataset_id, split)
     if registry.holdout_evaluation(model_id, dataset_id, key) is not None:
         raise ValueError("this model was already evaluated on this holdout")
-    rows = splits.holdout_rows(registry.dataset_rows(dataset_id), split)
+    dataset_rows = registry.dataset_rows(dataset_id)
+    rows = splits.holdout_rows(dataset_rows, split)
     if len(rows) < MIN_EVALUATION_ROWS:
         raise ValueError(f"insufficient holdout rows: {len(rows)}")
+    development, validation = splits.development_and_validation(dataset_rows, split)
+    label_guard.check_artifact(artifact, rows)
+    label_guard.check(development + validation, rows, context="holdout selection")
     X, y, _, groups = matrices(rows, names)
     holdout_metrics = compare(predict_proba(artifact, X), rows, names, y, groups, seed=seed)
     status = registry.evaluate_holdout(model_id, dataset_id, key, holdout_metrics)

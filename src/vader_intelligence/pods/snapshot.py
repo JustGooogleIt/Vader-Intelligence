@@ -1,4 +1,4 @@
-"""Dataset snapshots for research pods (`vi-pod-dataset-v2`).
+"""Dataset snapshots for research pods (`vi-pod-dataset-v3`).
 
 A snapshot is the only dataset a pod ever reads: the development and validation rows of
 one registry dataset under one chronological split, with the feature-set description it
@@ -7,8 +7,10 @@ needs to fit models. Embargo and holdout rows are dropped when the snapshot is b
 outside its declared segment (a holdout row included by mistake, or a tampered file) is
 refused. Since v2 a snapshot also carries the dataset's pinned holdout start (registry
 `holdout_pins`): its split must end before it and no row may fall on or after it, so an
-operator-chosen split cannot move final-holdout rows into a pod's view. The coordinator
-stores snapshots in the orchestration artifact store; workers receive verified copies.
+operator-chosen split cannot move final-holdout rows into a pod's view. Since v3, build
+and load also check that every development label predates every validation cutoff.
+The coordinator stores snapshots in the orchestration artifact store; workers receive
+verified copies.
 """
 
 import hashlib
@@ -18,9 +20,11 @@ from datetime import date
 
 from ..datasets import splits
 from ..datasets.splits import SplitDefinition
+from ..features import definitions
 from ..provenance import json_text
+from ..research import label_guard
 
-SNAPSHOT_SCHEMA = "vi-pod-dataset-v2"
+SNAPSHOT_SCHEMA = "vi-pod-dataset-v3"
 SNAPSHOT_KIND = "dataset_snapshot"
 EXECUTION_KIND = "execution_inputs"
 MANIFEST_KEYS = ("name", "evidence_kind", "feature_set")
@@ -56,7 +60,15 @@ def build(
     (`datasets.splits.guard`)."""
     if split.validation_through >= holdout_from:
         raise SnapshotRefused(f"split reaches the pinned holdout (from {holdout_from})")
+    try:
+        definitions.require_safe_feature_manifest(manifest["feature_set"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise SnapshotRefused(str(exc)) from None
     development, validation = splits.development_and_validation(rows, split)
+    try:
+        label_guard.check(development, validation, context="pod snapshot")
+    except ValueError as exc:
+        raise SnapshotRefused(str(exc)) from None
     payload = {
         "schema": SNAPSHOT_SCHEMA,
         "dataset_id": dataset_id,
@@ -73,8 +85,8 @@ def load(data: bytes) -> Snapshot:
         payload = json.loads(data)
     except (ValueError, UnicodeDecodeError):
         raise SnapshotRefused("snapshot is not JSON") from None
-    if isinstance(payload, dict) and payload.get("schema") == "vi-pod-dataset-v1":
-        raise SnapshotRefused("vi-pod-dataset-v1 carries no pinned holdout; rebuild the snapshot")
+    if isinstance(payload, dict) and payload.get("schema") in ("vi-pod-dataset-v1", "vi-pod-dataset-v2"):
+        raise SnapshotRefused("legacy snapshot lacks label-availability guard; rebuild the snapshot")
     if not isinstance(payload, dict) or set(payload) != {
         "schema",
         "dataset_id",
@@ -83,13 +95,17 @@ def load(data: bytes) -> Snapshot:
         "holdout_from",
         "segments",
     }:
-        raise SnapshotRefused("snapshot keys differ from vi-pod-dataset-v2")
+        raise SnapshotRefused("snapshot keys differ from vi-pod-dataset-v3")
     if payload["schema"] != SNAPSHOT_SCHEMA:
         raise SnapshotRefused("unsupported snapshot schema")
     if set(payload["segments"]) != {"development", "validation"}:
         raise SnapshotRefused("a snapshot holds only development and validation rows")
     if set(payload["manifest"]) != set(MANIFEST_KEYS):
         raise SnapshotRefused("snapshot manifest keys differ")
+    try:
+        definitions.require_safe_feature_manifest(payload["manifest"]["feature_set"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise SnapshotRefused(str(exc)) from None
     raw_split = dict(payload["split"])
     key = raw_split.pop("key", None)
     split = SplitDefinition(**raw_split)
@@ -111,6 +127,14 @@ def load(data: bytes) -> Snapshot:
                 raise SnapshotRefused(f"row {row.get('group')} is not in segment {segment}")
             if row["official_date"] >= holdout_from:
                 raise SnapshotRefused(f"row {row.get('group')} is in the pinned holdout")
+    try:
+        splits.assign(payload["segments"]["development"] + payload["segments"]["validation"], split)
+        label_guard.check(
+            payload["segments"]["development"], payload["segments"]["validation"],
+            context="pod snapshot",
+        )
+    except (ValueError, TypeError, KeyError) as exc:
+        raise SnapshotRefused(str(exc)) from None
     return Snapshot(
         payload["dataset_id"],
         payload["manifest"],

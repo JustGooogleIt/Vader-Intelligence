@@ -123,6 +123,7 @@ def demo_dataset(per_day=8, slope=2.5, seed=7, n_days=200):
                     "official_date": day,
                     "start": day + "T23:00:00+00:00",
                     "cutoff": day + "T22:00:00+00:00",
+                    "label_available_at": day + "T23:30:00+00:00",
                     "ticker": f"SYN-{game}-A",
                     "event_ticker": f"SYN-{game}",
                     "selected_team_id": 1,

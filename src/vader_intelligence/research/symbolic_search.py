@@ -20,12 +20,13 @@ from datetime import date, timedelta
 import numpy as np
 
 from ..datasets import splits
+from ..features import definitions
 from ..models import calibration as calibration_lib
-from ..models.artifact import ModelArtifact, dependency_versions, predict_proba
+from ..models.artifact import ModelArtifact, check_inputs, dependency_versions, predict_proba
 from ..models.preprocess import Preprocessor
 from ..provenance import source_hash
 from ..symbolic import SearchConfig, replay, search
-from . import training
+from . import label_guard, training
 
 INNER_VALIDATION_FRACTION = 0.25
 
@@ -42,16 +43,19 @@ def inner_split(rows, fraction, embargo_days):
     val = [i for i, r in enumerate(rows) if r["official_date"] >= cut]
     if len(train) < training.MIN_DEVELOPMENT_ROWS // 2 or len(val) < training.MIN_EVALUATION_ROWS:
         raise ValueError("inner split leaves too few rows")
+    if {rows[i]["group"] for i in train} & {rows[i]["group"] for i in val}:
+        raise ValueError("inner split divides a group")
     return train, val, cut
 
 
-def fit(manifest, dataset_id, development, *, split, config=None, clock=time.monotonic):
+def fit(manifest, dataset_id, development, *, validation, split, config=None, clock=time.monotonic):
     """Search on development rows only; needs no registry (research pods call it).
 
     Returns `{"artifact": ModelArtifact | None, "record", "experiment_manifest", "parity"}`;
     `artifact` is None when no valid expression was found.
     """
     config = config or SearchConfig()
+    definitions.require_safe_feature_manifest(manifest["feature_set"])
     if len(development) < training.MIN_DEVELOPMENT_ROWS:
         raise ValueError(f"insufficient development rows: {len(development)}")
     names = [f["name"] for f in manifest["feature_set"]["features"]]
@@ -59,6 +63,12 @@ def fit(manifest, dataset_id, development, *, split, config=None, clock=time.mon
     X, y, _, _ = training.matrices(development, names)
     inner_train, inner_val, cut = inner_split(
         development, INNER_VALIDATION_FRACTION, split.embargo_days
+    )
+    latest_label_at = label_guard.check(development, validation, context="symbolic selection")
+    label_guard.check(
+        [development[i] for i in inner_train],
+        [development[i] for i in inner_val],
+        context="symbolic inner fit",
     )
     preprocessor = Preprocessor.fit(X[inner_train], specs)
     Z_train = preprocessor.transform(X[inner_train])
@@ -108,6 +118,7 @@ def fit(manifest, dataset_id, development, *, split, config=None, clock=time.mon
             "selection_rule": record["selection"]["rule"],
             "validation_metrics_selection_biased": True,
             "preprocessor_fit_on": "search-training part of development",
+            "label_availability": {"policy": label_guard.POLICY, "latest_label_at": latest_label_at},
             "seed": config.seed,
             "code_hash": source_hash(),
             "dependencies": dependency_versions(),
@@ -121,7 +132,12 @@ def fit(manifest, dataset_id, development, *, split, config=None, clock=time.mon
 
 
 def validation_metrics(artifact, manifest, validation, *, seed):
+    definitions.require_safe_feature_manifest(manifest["feature_set"])
+    if artifact.training.get("feature_set") != manifest["feature_set"]["name"]:
+        raise ValueError("model and dataset use different feature sets")
+    label_guard.check_artifact(artifact, validation)
     names = [f["name"] for f in manifest["feature_set"]["features"]]
+    check_inputs(artifact, names)
     Xv, yv, _, gv = training.matrices(validation, names)
     return training.compare(predict_proba(artifact, Xv), validation, names, yv, gv, seed=seed) | {
         "selection_biased": True,
@@ -133,6 +149,7 @@ def validation_metrics(artifact, manifest, validation, *, seed):
 def run(registry, dataset_id, *, split, config=None, clock=time.monotonic):
     config = config or SearchConfig()
     manifest = registry.dataset(dataset_id)
+    definitions.require_safe_feature_manifest(manifest["feature_set"])
     pin = splits.guard(registry, dataset_id, split, pin_if_missing=True)
     rows = registry.dataset_rows(dataset_id)
     development, validation = splits.development_and_validation(rows, split)
@@ -140,7 +157,9 @@ def run(registry, dataset_id, *, split, config=None, clock=time.monotonic):
         raise ValueError(f"insufficient development rows: {len(development)}")
     if len(validation) < training.MIN_EVALUATION_ROWS:
         raise ValueError(f"insufficient validation rows: {len(validation)}")
-    fitted = fit(manifest, dataset_id, development, split=split, config=config, clock=clock)
+    fitted = fit(
+        manifest, dataset_id, development, validation=validation, split=split, config=config, clock=clock
+    )
     record, experiment_manifest = fitted["record"], fitted["experiment_manifest"]
     artifact, parity = fitted["artifact"], fitted["parity"]
     if artifact is None:

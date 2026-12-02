@@ -2,8 +2,8 @@
 
 One row per identified game: the selected contract (YES of the lower MLB team id, the
 forecast protocol's selection rule) at C = official start − 3600 s, features computed
-from quote series cut at C and from team results of earlier official dates, and the
-binary label from the selected market's settled result. Rows record the exact input
+from quote series cut at C, and the binary label from the selected market's settled
+result. Team-result feature sets are refused until point-in-time result evidence exists. Rows record the exact input
 retrievals (candle and schedule fetch ids) and the label's availability time.
 
 Evidence kind `historical_retrieval`: everything was retrieved after the fact. The
@@ -27,7 +27,7 @@ ASSUMPTIONS = [
     "candle values treated as known at end_period_ts",
     "official start from the schedule as retrieved later; contracts whose stated or "
     "ticker start differs from it are excluded, not reinterpreted",
-    "team features use results from strictly earlier official dates of the same season",
+    "team-result features are refused: prior official dates do not establish availability",
     "selected contract: YES of the lower MLB team id (forecast protocol selection rule)",
 ]
 
@@ -125,10 +125,14 @@ def build(
         raise ValueError("dates required")
     if through_date < start_date:
         raise ValueError("empty date range")
-    definitions.feature_set(feature_set)  # validates the name
+    definitions.require_available_team_history(feature_set)
     records = interpret.markets(db, run_id)
     games = interpret.schedule(db, run_id)
-    histories = team_histories(games)
+    histories = (
+        team_histories(games)
+        if any(item.family == "team" for item in definitions.feature_set(feature_set))
+        else {}
+    )
     candle_index = interpret.candle_index(db, run_id)
     exclusions, rows = {}, []
 

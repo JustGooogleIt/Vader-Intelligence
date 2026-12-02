@@ -6,6 +6,7 @@ reachable only through a ledger-recorded run. Values are invented.
 """
 
 import fcntl
+import hashlib
 import json
 from dataclasses import replace
 from datetime import date, datetime, timedelta
@@ -22,6 +23,7 @@ from vader_intelligence.datasets import splits
 from vader_intelligence.datasets.splits import SplitDefinition
 from vader_intelligence.history.acquire import Acquisition
 from vader_intelligence.models.artifact import ModelArtifact
+from vader_intelligence.provenance import json_text
 from vader_intelligence.research import backtest, training
 from vader_intelligence.research.registry import Registry
 from vader_intelligence.trading.simulator import ForecastInput, PaperConfig, run_paper
@@ -96,8 +98,16 @@ def test_hand_checked_fill_only_under_the_depth_scenario(store, config, tmp_path
 def registered(store, config, tmp_path, split):
     manifest, rows = archive(store, config)
     registry = Registry(tmp_path / "research")
-    dataset_id = registry.register_dataset(manifest, rows)
     synthetic_manifest, synthetic_rows = synthetic_dataset()
+    if split == HOLDOUT:
+        # Synthetic selection history is explicit; the archive rows remain the holdout.
+        rows = [
+            r | {"group": f"selection-{r['group']}"}
+            for r in synthetic_rows if r["official_date"] <= split.validation_through
+        ] + rows
+        data = "".join(json_text(row) + "\n" for row in rows).encode()
+        manifest = manifest | {"rows": len(rows), "rows_sha256": hashlib.sha256(data).hexdigest()}
+    dataset_id = registry.register_dataset(manifest, rows)
     synthetic_id = registry.register_dataset(synthetic_manifest, synthetic_rows)
     trained = training.train(
         registry, synthetic_id, family="logistic", split=SYNTHETIC_SPLIT, grid={"C": [1.0]}

@@ -50,6 +50,7 @@ def synthetic_dataset(n_days=200, per_day=4, seed=7, flip_after=None):
                     "official_date": day,
                     "start": day + "T23:00:00+00:00",
                     "cutoff": day + "T22:00:00+00:00",
+                    "label_available_at": day + "T23:30:00+00:00",
                     "features": features,
                     "y": y,
                 }

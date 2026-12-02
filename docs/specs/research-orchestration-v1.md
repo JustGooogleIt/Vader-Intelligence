@@ -203,8 +203,9 @@ run` (holdout segment requires `--acknowledge-holdout` and is ledger-recorded).
   the registry (`holdout_pins`).
   - `snapshot_dataset` pins it at the first snapshot when it is absent, and refuses any
     split whose validation reaches it.
-  - Snapshots are `vi-pod-dataset-v2`: they carry `holdout_from`, `load` refuses any row
-    on or after it, and v1 snapshots must be rebuilt.
+  - Snapshots are `vi-pod-dataset-v3`: they carry `holdout_from`, `load` refuses any row
+    on or after it, and v1/v2 snapshots must be rebuilt. Version 3 also requires
+    development labels before validation cutoffs; see [label availability](../research-label-availability.md).
   - Holdout-ledger entries are keyed by the pin, so two splits with the same holdout
     rows share one entry.
   - Training, symbolic search and backtests apply the same guard.

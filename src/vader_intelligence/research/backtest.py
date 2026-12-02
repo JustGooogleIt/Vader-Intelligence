@@ -27,6 +27,7 @@ from decimal import Decimal, InvalidOperation
 import numpy as np
 
 from ..datasets import splits
+from ..features import definitions
 from ..forecast.references import digest as reference_digest
 from ..history import interpret
 from ..models.artifact import ArtifactError, ModelArtifact, check_inputs, predict_proba
@@ -186,6 +187,7 @@ def check_labels(execution, rows):
 def forecasts(artifact_json, manifest, rows, model_id):
     """One forecast per row at its cutoff, from the row's features only."""
     artifact = ModelArtifact.from_dict(json.loads(artifact_json))
+    definitions.require_safe_feature_manifest(manifest["feature_set"])
     names = [f["name"] for f in manifest["feature_set"]["features"]]
     if artifact.training.get("feature_set") != manifest["feature_set"]["name"]:
         raise ValueError("model and dataset use different feature sets")
@@ -195,6 +197,7 @@ def forecasts(artifact_json, manifest, rows, model_id):
         raise ValueError(str(exc)) from None
     if not rows:
         return []
+    training.label_guard.check_artifact(artifact, rows)
     X, _, _, _ = training.matrices(rows, names)
     p = predict_proba(artifact, X)
     out = []
@@ -455,6 +458,11 @@ def _simulate(
     rows = segment_rows(registry, dataset_id, split, segment)
     if segment == "holdout" and len(rows) < min_holdout_rows:
         raise ValueError(f"insufficient holdout rows: {len(rows)}")
+    if segment == "holdout":
+        development, validation = splits.development_and_validation(
+            registry.dataset_rows(dataset_id), split
+        )
+        training.label_guard.check(development + validation, rows, context="holdout selection")
     check_labels(execution, rows)
     forecast_inputs = forecasts(artifact_json, manifest, rows, model_id)
     # The label leads with where the inputs came from, never with the payload's claim.

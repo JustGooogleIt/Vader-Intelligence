@@ -30,10 +30,11 @@ import numpy as np
 
 from ..datasets import splits
 from ..datasets.splits import SplitDefinition
+from ..features import definitions
 from ..models import metrics
 from ..models.artifact import ModelArtifact, check_inputs, predict_proba
 from ..provenance import json_text
-from ..research import backtest, training
+from ..research import backtest, label_guard, training
 from .candidates import (
     EVALUATOR,
     HOLDOUT_STATES,
@@ -148,6 +149,14 @@ def accept_model(store, registry, task_id, now=None) -> str:
     require(artifact.training.get("dataset_id") == snapshot.dataset_id, "dataset mismatch")
     require(artifact.training.get("split", {}).get("key") == snapshot.split.key, "split mismatch")
     require(artifact.training.get("feature_set") == snapshot.feature_set, "feature set mismatch")
+    label_guard.check_artifact(artifact, snapshot.validation)
+    expected_latest = label_guard.check(
+        snapshot.development, snapshot.validation, context="candidate selection"
+    )
+    require(
+        artifact.training["label_availability"]["latest_label_at"] == expected_latest,
+        "model label availability differs from the snapshot",
+    )
     require(
         registry.holdout_from(snapshot.dataset_id) == snapshot.holdout_from,
         "snapshot holdout differs from the dataset's pinned holdout",
@@ -202,10 +211,14 @@ def recompute(registry, spec, criteria: Criteria) -> dict:
     """The validation comparison from the registry's rows and the registered artifact."""
     split = SplitDefinition(**spec["split"])
     manifest = registry.dataset(spec["dataset_id"])
+    definitions.require_safe_feature_manifest(manifest["feature_set"])
     _, validation = splits.development_and_validation(
         registry.dataset_rows(spec["dataset_id"]), split
     )
     artifact = ModelArtifact.from_dict(json.loads(registry.model_artifact(spec["model_sha256"])))
+    if artifact.training.get("feature_set") != manifest["feature_set"]["name"]:
+        raise ValueError("model and dataset use different feature sets")
+    label_guard.check_artifact(artifact, validation)
     names = [f["name"] for f in manifest["feature_set"]["features"]]
     check_inputs(artifact, names)  # the same columns, by name and order
     X, y, dates, groups = training.matrices(validation, names)

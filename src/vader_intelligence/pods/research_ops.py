@@ -84,7 +84,7 @@ def backtest_inputs(params, store):
 
 
 def _model(ctx, sha256, snapshot):
-    from ..models.artifact import ModelArtifact
+    from ..models.artifact import ModelArtifact, check_inputs
 
     try:
         artifact = ModelArtifact.from_dict(json.loads(ctx.read_input(sha256)))
@@ -92,6 +92,13 @@ def _model(ctx, sha256, snapshot):
         raise DeterministicFailure(f"candidate model refused: {exc}") from None
     if artifact.training.get("feature_set") != snapshot.feature_set:
         raise DeterministicFailure("candidate model uses another feature set")
+    from ..research import label_guard
+
+    try:
+        label_guard.check_artifact(artifact, snapshot.validation)
+        check_inputs(artifact, [f["name"] for f in snapshot.manifest["feature_set"]["features"]])
+    except ValueError as exc:
+        raise DeterministicFailure(str(exc)) from None
     return artifact
 
 
@@ -119,6 +126,7 @@ def train_model(params: TrainModelParams, ctx):
             snapshot.manifest,
             snapshot.dataset_id,
             snapshot.development,
+            validation=snapshot.validation,
             family=FAMILIES[params.model_family],
             split=snapshot.split,
             grid=h.get("grid") or None,
@@ -181,6 +189,7 @@ def symbolic_search_op(params: SymbolicSearchParams, ctx):
             snapshot.manifest,
             snapshot.dataset_id,
             snapshot.development,
+            validation=snapshot.validation,
             split=snapshot.split,
             config=config,
         )

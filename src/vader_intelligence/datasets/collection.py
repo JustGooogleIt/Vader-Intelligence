@@ -78,10 +78,14 @@ def build(
         raise ValueError("quote_source must be listing or book")
     if not isinstance(start_date, date) or not isinstance(through_date, date):
         raise ValueError("dates required")
-    definitions.feature_set(feature_set)
+    definitions.require_available_team_history(feature_set)
     records = interpret.markets(history_db)
     games = interpret.schedule(history_db)
-    histories = team_histories(games)
+    histories = (
+        team_histories(games)
+        if any(item.family == "team" for item in definitions.feature_set(feature_set))
+        else {}
+    )
     kind = "market" if quote_source == "listing" else "book"
     runs = lineage_runs(collection_db, lineage)
     adapter = quotes.from_listing if quote_source == "listing" else quotes.from_books

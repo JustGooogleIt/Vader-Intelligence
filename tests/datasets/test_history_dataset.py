@@ -24,7 +24,7 @@ from vader_intelligence.research.registry import Registry
 DAY = date(2026, 9, 20)
 
 
-def build(store, config, *, handler=None, feature_set="fs-full-v1", **kwargs):
+def build(store, config, *, handler=None, feature_set="fs-market-v1", **kwargs):
     synthetic.acquire(store, config, [], **({"handler": handler} if handler else {}))
     return dataset_history.build(
         store.db, feature_set=feature_set, start_date=DAY, through_date=DAY, name="t", **kwargs
@@ -47,7 +47,7 @@ def test_rows_labels_inputs_and_manifest(store, config):
     assert phi["features"]["selected_is_home"] == 1.0
     assert phi["inputs"]["selected_candle_fetches"] and phi["inputs"]["schedule_fetch"]
     assert phi["start_corroborated"] is True
-    assert manifest["feature_set"]["forward_capable"] is False  # team features included
+    assert manifest["feature_set"]["forward_capable"] is True  # market-only features
     assert manifest["rows_sha256"] and manifest["code_hash"]
 
 
@@ -138,7 +138,7 @@ def test_team_history_uses_only_earlier_official_dates():
 def test_builds_are_deterministic_and_the_registry_deduplicates(store, config, tmp_path):
     manifest, rows = build(store, config)
     again, rows_again = dataset_history.build(
-        store.db, feature_set="fs-full-v1", start_date=DAY, through_date=DAY, name="t"
+        store.db, feature_set="fs-market-v1", start_date=DAY, through_date=DAY, name="t"
     )
     assert again == manifest and rows_again == rows
     registry = Registry(tmp_path / "research")

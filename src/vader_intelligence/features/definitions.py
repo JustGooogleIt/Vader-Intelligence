@@ -1,9 +1,10 @@
 """Versioned point-in-time feature definitions (roadmap B1).
 
 Every feature is a named, versioned function of a `FeatureContext` built for one
-opportunity at its cutoff C. The context holds only what was observable at C: quote
-series already cut at C, and team results from official dates strictly before the
-game's own official date. A feature returns a float or None (missing); its declared
+opportunity at its cutoff C. Quote series are cut at C; team results are filtered by
+prior official date, which is not proof they were observable at C. Team-result feature
+generation is therefore refused until a versioned point-in-time source exists. A feature
+returns a float or None (missing); its declared
 missing-data treatment is applied later, inside model training, fit on training rows
 only. `forward_capable` says whether forward (witnessed, collected) evidence can supply
 the feature at C; a model using any feature that is not forward capable can never run in
@@ -444,6 +445,30 @@ def feature_set(name):
     return [DEFINITIONS[key] for key in FEATURE_SETS[name]]
 
 
+def require_available_team_history(name):
+    """Refuse team-result features until point-in-time result evidence is supported.
+
+    Version 1 team features use prior official dates, which do not prove that a
+    postponed game's result existed at the prediction cutoff. Do not reinterpret
+    those features under the same version; preserve their descriptions for old models.
+    """
+    if any(definition.family == "team" for definition in feature_set(name)):
+        raise ValueError(
+            "team-history feature generation is unavailable: prior official dates "
+            "do not prove results were known at the prediction cutoff"
+        )
+
+
+def require_safe_feature_manifest(description):
+    """Require a known, unchanged feature-set identity before protected research use."""
+    name = description["name"]
+    require_available_team_history(name)
+    expected = [(item.name, item.version) for item in feature_set(name)]
+    observed = [(item["name"], item["version"]) for item in description["features"]]
+    if observed != expected:
+        raise ValueError("feature manifest differs from the named feature set")
+
+
 def describe_set(name):
     definitions = feature_set(name)
     return {
@@ -455,6 +480,7 @@ def describe_set(name):
 
 def compute(name, ctx):
     """Feature values (float or None) of the set for one context, in the set's order."""
+    require_available_team_history(name)
     values = {}
     for definition in feature_set(name):
         value = definition.fn(ctx)
