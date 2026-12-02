@@ -21,7 +21,7 @@ from vader_intelligence.storage import Store, retrieval_instant, retrieval_text_
 TICKER = "KXMLBGAME-26SEP271505HOUATH"
 
 
-def history_archive(path, config):
+def history_archive(path, config, *, acquisitions=1, flip_last=False):
     event = json.loads(
         next(r["body"] for r in fixture_data()["responses"] if r["stage"] == "event")
     )
@@ -46,6 +46,8 @@ def history_archive(path, config):
     game["teams"]["away"].update(score=5, isWinner=True)
     game["teams"]["home"].update(score=2, isWinner=False)
 
+    flip = False
+
     def handler(request):
         path_ = request.url.path.removeprefix("/trade-api/v2")
         if path_ == "/historical/cutoff":
@@ -53,7 +55,19 @@ def history_archive(path, config):
         if path_ == "/historical/markets":
             return response(data={"markets": [], "cursor": ""})
         if path_ == "/markets":
-            return response(data={"markets": markets, "cursor": ""})
+            listed = markets
+            if flip:
+                listed = [
+                    market
+                    | {
+                        "result": "no" if market["result"] == "yes" else "yes",
+                        "settlement_value_dollars": "0.0000"
+                        if market["result"] == "yes"
+                        else "1.0000",
+                    }
+                    for market in markets
+                ]
+            return response(data={"markets": listed, "cursor": ""})
         if request.url.host == "statsapi.mlb.com":
             return response(data=schedule)
         if path_.endswith("/candlesticks"):
@@ -69,7 +83,11 @@ def history_archive(path, config):
     store = Store(path, min_free_bytes=1)
     reader = synthetic.history_reader(store, config, handler)
     try:
-        Acquisition(store, reader).run(start_date=date(2026, 9, 27), through_date=date(2026, 9, 27))
+        for index in range(acquisitions):
+            flip = flip_last and index == acquisitions - 1
+            Acquisition(store, reader).run(
+                start_date=date(2026, 9, 27), through_date=date(2026, 9, 27)
+            )
     finally:
         reader.close()
     return store
@@ -114,11 +132,81 @@ def test_rows_use_only_quotes_retrieved_by_the_cutoff_and_label_from_history(arc
     assert books[0]["features"]["mid_c"] == pytest.approx(0.645)  # 0.64 bid / 1 - 0.35 ask
 
 
+def mark_live(db, run_id):
+    """Simulate live provenance in disposable synthetic archives, never real evidence."""
+    text = db.execute("SELECT provenance_json FROM runs WHERE id=?", (run_id,)).fetchone()[0]
+    provenance = json.loads(text)
+    provenance["tool_configuration"]["source_lineage"] = "live"
+    db.execute("UPDATE runs SET provenance_json=? WHERE id=?", (json.dumps(provenance), run_id))
+    db.commit()
+
+
 def test_live_lineage_never_admits_synthetic_collection(archives):
     collection_db, history_db = archives
+    mark_live(history_db, history_db.execute("SELECT id FROM runs").fetchone()[0])
     manifest, rows = build(collection_db, history_db, lineage="live")
     assert manifest["evidence_kind"] == "archived_collection" and rows == []
     assert manifest["exclusions"] == {"no_listing_before_cutoff": 1}
+
+
+def test_live_collection_rejects_synthetic_history(archives):
+    collection_db, history_db = archives
+    mark_live(collection_db, collection_db.execute("SELECT id FROM runs").fetchone()[0])
+    with pytest.raises(ValueError, match="synthetic history"):
+        build(collection_db, history_db, lineage="live")
+
+
+def test_live_collection_rejects_mixed_history(store, config, tmp_path, monkeypatch):
+    collect(store, config, origin=at(18, 3))
+    mark_live(store.db, store.db.execute("SELECT id FROM runs").fetchone()[0])
+    history = history_archive(tmp_path / "mixed.sqlite3", config, acquisitions=2, flip_last=True)
+    try:
+        mark_live(history.db, history.db.execute("SELECT id FROM runs ORDER BY rowid").fetchone()[0])
+        # Simulate the old unchecked path: the latest synthetic record overrides the live one.
+        with monkeypatch.context() as patch:
+            patch.setattr(collection, "_history_evidence_kind", lambda db, lineage: "unchecked")
+            manifest, rows = build(store.db, history.db, lineage="live")
+        assert manifest["evidence_kind"] == "archived_collection" and rows[0]["y"] == 0
+        fetch_run = history.db.execute(
+            "SELECT q.run_id FROM fetches f JOIN requests q ON q.id=f.request_id WHERE f.id=?",
+            (rows[0]["inputs"]["label_fetch"],),
+        ).fetchone()[0]
+        from vader_intelligence.forecast.references import run_source_mode
+
+        assert run_source_mode(history.db, fetch_run) == "synthetic"
+        with pytest.raises(ValueError, match="mixes live and synthetic"):
+            build(store.db, history.db, lineage="live")
+    finally:
+        history.close()
+
+
+def test_live_collection_with_live_history_keeps_provenance(archives):
+    collection_db, history_db = archives
+    mark_live(collection_db, collection_db.execute("SELECT id FROM runs").fetchone()[0])
+    mark_live(history_db, history_db.execute("SELECT id FROM runs").fetchone()[0])
+    manifest, rows = build(collection_db, history_db, lineage="live")
+    assert manifest["evidence_kind"] == "archived_collection" and len(rows) == 1
+    assert manifest["source"]["history_evidence_kind"] == "historical_retrieval"
+
+
+def test_synthetic_collection_with_live_history_stays_synthetic(archives):
+    collection_db, history_db = archives
+    mark_live(history_db, history_db.execute("SELECT id FROM runs").fetchone()[0])
+    manifest, rows = build(collection_db, history_db)
+    assert manifest["evidence_kind"] == "synthetic" and len(rows) == 1
+    assert manifest["source"]["history_evidence_kind"] == "historical_retrieval"
+
+
+def test_history_stages_from_non_acquisition_runs_are_refused(archives):
+    collection_db, history_db = archives
+    history_db.execute(
+        "INSERT INTO runs SELECT 'other', 'collect', started_at, finished_at, status,"
+        " provenance_json, summary_json FROM runs LIMIT 1"
+    )
+    history_db.execute("UPDATE requests SET run_id='other' WHERE stage='hist-schedule'")
+    history_db.commit()
+    with pytest.raises(ValueError, match="historical-acquire runs"):
+        build(collection_db, history_db)
 
 
 def test_quotes_after_the_cutoff_are_invisible(store, config, tmp_path):

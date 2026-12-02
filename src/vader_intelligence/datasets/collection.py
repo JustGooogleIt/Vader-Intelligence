@@ -8,7 +8,10 @@ historical-acquisition archive (both archives are opened read-only by the caller
 Evidence kind `archived_collection`: contemporaneous retrievals, but never witnessed by
 the forecast journal, so this is neither forward evidence nor a forecast record; it is a
 research dataset. Comparing it with the candle-based dataset for the same games tests the
-history assumption that candle values were known at their end time.
+history assumption that candle values were known at their end time. The history archive
+must contain one acquisition lineage; mixed lineages are refused before interpretation.
+Live collection datasets require live history. A synthetic collection dataset may use
+live history but remains synthetic, and the manifest records the history evidence kind.
 """
 
 import json
@@ -19,7 +22,14 @@ from ..history import interpret
 from ..provenance import json_text, source_hash
 from ..storage import retrieval_instant, retrieval_text_bound
 from .history import ASSUMPTIONS as HISTORY_ASSUMPTIONS
-from .history import HORIZON, archive_identity, before, label_of, team_histories
+from .history import (
+    HORIZON,
+    archive_identity,
+    before,
+    label_of,
+    team_histories,
+    validate_history_sources,
+)
 
 DATASET_FORMAT = "dataset-v1"
 QUOTE_SOURCES = ("listing", "book")
@@ -40,6 +50,19 @@ def lineage_runs(db, lineage):
         for (run_id,) in db.execute("SELECT id FROM runs")
         if run_source_mode(db, run_id) == lineage
     }
+
+
+def _history_evidence_kind(db, lineage):
+    """Validate all runs the history interpreter can consume before classifying rows.
+
+    History interpretation reads every successful listing and schedule stage in sequence.
+    A mixed archive cannot be safely filtered after latest-record selection, so refuse it.
+    Synthetic quote datasets remain synthetic even when the history archive is live.
+    """
+    kind = validate_history_sources(db, include_candles=False)
+    if lineage == "live" and kind != "historical_retrieval":
+        raise ValueError("live collection cannot use synthetic history")
+    return kind
 
 
 def _observations(db, ticker, kind, cutoff, runs):
@@ -79,11 +102,12 @@ def build(
     if not isinstance(start_date, date) or not isinstance(through_date, date):
         raise ValueError("dates required")
     definitions.feature_set(feature_set)
+    runs = lineage_runs(collection_db, lineage)
+    history_kind = _history_evidence_kind(history_db, lineage)
     records = interpret.markets(history_db)
     games = interpret.schedule(history_db)
     histories = team_histories(games)
     kind = "market" if quote_source == "listing" else "book"
-    runs = lineage_runs(collection_db, lineage)
     adapter = quotes.from_listing if quote_source == "listing" else quotes.from_books
     exclusions, rows = {}, []
 
@@ -166,6 +190,7 @@ def build(
             "kind": "collection_archive",
             "quote_source": quote_source,
             "lineage": lineage,
+            "history_evidence_kind": history_kind,
             "collection_archive": _collection_identity(collection_db),
             "label_and_identity_archive": archive_identity(history_db),
             "interpretation": interpret.INTERPRETATION,

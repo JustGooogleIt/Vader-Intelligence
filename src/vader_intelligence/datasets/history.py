@@ -8,7 +8,9 @@ retrievals (candle and schedule fetch ids) and the label's availability time.
 
 Evidence kind `historical_retrieval`: everything was retrieved after the fact. The
 manifest lists the interpretation assumptions; nothing here may be presented as forward
-or witnessed evidence.
+or witnessed evidence. Before interpretation, all consumed history stages must come
+from historical-acquire runs with one source lineage. An explicit run selector narrows
+both the check and the interpreted records; previously registered datasets are unchanged.
 """
 
 from datetime import date, datetime, timedelta, timezone
@@ -70,6 +72,36 @@ def evidence_kind(db, run_id=None):
     raise ValueError("the archive mixes live and synthetic acquisition runs; select one run")
 
 
+def validate_history_sources(db, run_id=None, *, include_candles=True):
+    """Check the lineage of every stage consumed by the selected dataset builder.
+
+    A run selector narrows both the interpreter and this check. Without one, a
+    successful history-stage response from any non-acquisition run must be refused,
+    rather than letting latest-record selection combine it with a different lineage.
+    """
+    if run_id is not None:
+        row = db.execute("SELECT kind FROM runs WHERE id=?", (run_id,)).fetchone()
+        if row is None or row[0] != "historical-acquire":
+            raise ValueError("historical evidence must originate from historical-acquire runs")
+    kind = evidence_kind(db, run_id)
+    stages = (*interpret.LISTING_STAGES, "hist-schedule")
+    if include_candles:
+        stages += ("hist-candles",)
+    query = (
+        "SELECT 1 FROM fetches f JOIN requests q ON q.id=f.request_id"
+        " LEFT JOIN runs r ON r.id=q.run_id WHERE f.state='ok' AND q.stage IN ("
+        + ",".join("?" for _ in stages)
+        + ") AND (r.id IS NULL OR r.kind<>'historical-acquire')"
+    )
+    params = list(stages)
+    if run_id is not None:
+        query += " AND q.run_id=?"
+        params.append(run_id)
+    if db.execute(query + " LIMIT 1", params).fetchone() is not None:
+        raise ValueError("historical evidence must originate from historical-acquire runs")
+    return kind
+
+
 def team_histories(games):
     """team id → time-ordered TeamGame results of final regular/postseason games."""
     histories = {}
@@ -126,6 +158,7 @@ def build(
     if through_date < start_date:
         raise ValueError("empty date range")
     definitions.feature_set(feature_set)  # validates the name
+    source_kind = validate_history_sources(db, run_id)
     records = interpret.markets(db, run_id)
     games = interpret.schedule(db, run_id)
     histories = team_histories(games)
@@ -209,7 +242,7 @@ def build(
     manifest = {
         "format": DATASET_FORMAT,
         "name": name,
-        "evidence_kind": evidence_kind(db, run_id),
+        "evidence_kind": source_kind,
         "source": {
             "kind": "history_archive",
             "interpretation": interpret.INTERPRETATION,
